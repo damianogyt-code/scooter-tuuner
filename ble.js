@@ -1,194 +1,145 @@
-// ============================================================
-// ble.js – Web Bluetooth Layer
-// Connect, Disconnect, Send Queue, Receive Buffer
-// ============================================================
+import { UUIDS } from "./registers.js";
 
-import { BLE_UUID, TIMING } from "./registers.js";
-import {
-  processIncomingChunk,
-  resetReceiveBuffer,
-  clearResponseWaiters,
-  splitPacket,
-} from "./protocol.js";
-import { NinebotCrypto } from "./crypto.js";
+let device = null;
+let server = null;
 
-let bleDevice = null;
-let gattServer = null;
-let txChar = null;
-let rxChar = null;
+const logListeners = [];
+const statusListeners = [];
 
-export let ninebotCrypto = null;
-export let isConnected = false;
-
-const sendQueue = [];
-let isSending = false;
-let onDisconnectCallback = null;
-
-export function onDisconnect(cb) {
-  onDisconnectCallback = cb;
+function log(message) {
+  logListeners.forEach(fn => fn(message));
 }
 
-export async function bleConnect() {
+function status(value) {
+  statusListeners.forEach(fn => fn(value));
+}
+
+export function onLog(callback) {
+  logListeners.push(callback);
+}
+
+export function onStatus(callback) {
+  statusListeners.push(callback);
+}
+
+function formatUUID(uuid) {
+  return String(uuid).toLowerCase();
+}
+
+function describeProperties(p) {
+  const result = [];
+
+  if (p.read) result.push("READ");
+  if (p.write) result.push("WRITE");
+  if (p.writeWithoutResponse) result.push("WRITE_NO_RESPONSE");
+  if (p.notify) result.push("NOTIFY");
+  if (p.indicate) result.push("INDICATE");
+
+  return result.join(", ") || "BRAK";
+}
+
+export async function connectScooter() {
   if (!navigator.bluetooth) {
-    throw new Error(
-      "Web Bluetooth nicht unterstützt. Bitte Chrome auf Android oder Desktop nutzen."
-    );
+    throw new Error("Przeglądarka nie obsługuje Web Bluetooth.");
   }
 
-  bleDevice = await navigator.bluetooth.requestDevice({
+  if (device?.gatt?.connected) {
+    log("Urządzenie jest już połączone.");
+    return;
+  }
+
+  log("Otwieram wybór urządzenia Bluetooth...");
+
+  device = await navigator.bluetooth.requestDevice({
     acceptAllDevices: true,
-    optionalServices: [BLE_UUID.UART_SERVICE],
+    optionalServices: UUIDS.SERVICES
   });
 
-  bleDevice.addEventListener("gattserverdisconnected", _handleDisconnect);
+  log("Wybrane urządzenie: " + (device.name || "bez nazwy"));
+  log("ID urządzenia: " + device.id);
 
-  gattServer = await bleDevice.gatt.connect();
-  const service = await gattServer.getPrimaryService(BLE_UUID.UART_SERVICE);
-  txChar = await service.getCharacteristic(BLE_UUID.TX_CHAR);
-  rxChar = await service.getCharacteristic(BLE_UUID.RX_CHAR);
-
-  rxChar.addEventListener("characteristicvaluechanged", _onDataReceived);
-  await rxChar.startNotifications();
-
-  ninebotCrypto = new NinebotCrypto();
-  isConnected = true;
-  resetReceiveBuffer();
-  clearResponseWaiters();
-
-  _diagnostic("BLE connected", {
-    name: bleDevice.name ?? "Unbekanntes Gerät",
-    gattConnected: Boolean(gattServer?.connected),
-    service: BLE_UUID.UART_SERVICE,
-    tx: BLE_UUID.TX_CHAR,
-    rx: BLE_UUID.RX_CHAR,
+  device.addEventListener("gattserverdisconnected", () => {
+    server = null;
+    status("rozłączono");
+    log("Połączenie GATT zostało przerwane.");
   });
 
-  return bleDevice.name ?? "Unbekanntes Gerät";
-}
+  log("Łączę GATT...");
 
-export function bleDisconnect() {
-  if (bleDevice && bleDevice.gatt.connected) {
-    bleDevice.gatt.disconnect();
-  }
-  _cleanupState();
-}
+  server = await device.gatt.connect();
 
-export function sendPacket(packet, encrypt = false) {
-  let data = packet;
-  if (encrypt && ninebotCrypto && ninebotCrypto._key) {
-    data = ninebotCrypto.encrypt(packet);
-  }
-  _diagnostic("BLE TX", { encrypted: Boolean(encrypt), hex: _hex(data) });
-  sendQueue.push(data);
-  if (!isSending) _processQueue();
-}
+  status("połączono: " + (device.name || device.id));
+  log("Połączono z GATT.");
 
-export async function sendRaw(bytes, times = 3) {
-  for (let i = 0; i < times; i++) {
-    await txChar.writeValue(bytes);
-    await _delay(TIMING.BETWEEN_WRITES_MS);
-  }
-}
+  const services = await server.getPrimaryServices();
 
-export function getCrypto() {
-  return ninebotCrypto;
-}
+  log("Liczba usług: " + services.length);
 
-async function _processQueue() {
-  if (!txChar || !isConnected) {
-    isSending = false;
-    sendQueue.length = 0;
-    return;
-  }
-  isSending = true;
-  while (sendQueue.length > 0) {
-    const pkt = sendQueue.shift();
-    const chunks = splitPacket(pkt);
-    for (const chunk of chunks) {
-      try {
-        await txChar.writeValue(chunk);
-      } catch (e) {
-        _diagnostic("BLE write error", { message: e?.message ?? String(e) });
-        console.error("BLE write error:", e);
+  for (const service of services) {
+    log("");
+    log("USŁUGA: " + formatUUID(service.uuid));
+
+    const characteristics = await service.getCharacteristics();
+
+    for (const characteristic of characteristics) {
+      log(
+        "  CHAR: " +
+        formatUUID(characteristic.uuid) +
+        " [" +
+        describeProperties(characteristic.properties) +
+        "]"
+      );
+
+      if (
+        characteristic.properties.notify ||
+        characteristic.properties.indicate
+      ) {
+        try {
+          await characteristic.startNotifications();
+
+          characteristic.addEventListener(
+            "characteristicvaluechanged",
+            event => {
+              const value = event.target.value;
+              const bytes = [];
+
+              for (let i = 0; i < value.byteLength; i++) {
+                bytes.push(
+                  value.getUint8(i).toString(16).padStart(2, "0")
+                );
+              }
+
+              log(
+                "RX " +
+                formatUUID(characteristic.uuid) +
+                ": " +
+                bytes.join(" ").toUpperCase()
+              );
+            }
+          );
+
+          log("  Nasłuch powiadomień uruchomiony.");
+        } catch (error) {
+          log("  Błąd powiadomień: " + error.message);
+        }
       }
-      await _delay(TIMING.CHUNK_DELAY_MS);
     }
-    await _delay(TIMING.QUEUE_DELAY_MS);
-  }
-  isSending = false;
-}
-
-function _onDataReceived(event) {
-  const value = event?.target?.value;
-  if (!value) {
-    _diagnostic("BLE RX empty event");
-    return;
   }
 
-  // DataView can be a slice of a larger ArrayBuffer. Respect its offset/length.
-  const raw = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  _diagnostic("BLE RX", { hex: _hex(raw), length: raw.length });
+  log("");
+  log("Diagnostyka zakończona.");
+}
 
-  let chunk = raw;
-  if (ninebotCrypto && ninebotCrypto._key) {
-    chunk = ninebotCrypto.decrypt(raw);
+export function disconnectScooter() {
+  if (device?.gatt?.connected) {
+    device.gatt.disconnect();
   }
 
-  processIncomingChunk(chunk, _handleCompletePacket);
+  server = null;
+  status("rozłączono");
+  log("Rozłączono.");
 }
 
-function _handleCompletePacket(packet) {
-  _diagnostic("Valid protocol packet", {
-    src: packet[3],
-    dst: packet[4],
-    cmd: `0x${packet[5].toString(16).padStart(2, "0")}`,
-    arg: `0x${packet[6].toString(16).padStart(2, "0")}`,
-    length: packet.length,
-    hex: _hex(packet),
-  });
-
-  if (typeof window._ninebotPacketHook === "function") {
-    window._ninebotPacketHook(packet);
-  }
-}
-
-function _diagnostic(message, details = {}) {
-  const entry = { time: new Date().toISOString(), message, ...details };
-  console.info("[Ninebot diagnostic]", entry);
-  if (
-    typeof window !== "undefined" &&
-    typeof window._ninebotDiagnosticHook === "function"
-  ) {
-    window._ninebotDiagnosticHook(entry);
-  }
-}
-
-function _hex(bytes) {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0"))
-    .join(" ")
-    .toUpperCase();
-}
-
-function _handleDisconnect() {
-  _diagnostic("BLE disconnected");
-  _cleanupState();
-  if (typeof onDisconnectCallback === "function") {
-    onDisconnectCallback();
-  }
-}
-
-function _cleanupState() {
-  isConnected = false;
-  gattServer = null;
-  txChar = null;
-  rxChar = null;
-  isSending = false;
-  sendQueue.length = 0;
-  resetReceiveBuffer();
-  clearResponseWaiters();
-  if (ninebotCrypto) ninebotCrypto.reset();
-}
-
-function _delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export function isConnected() {
+  return Boolean(device?.gatt?.connected);
 }
