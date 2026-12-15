@@ -1,6 +1,6 @@
 // ============================================================
 // pairing.js – BLE307 3-Step Pairing / Auth Flow
-// FIX: Register response listener BEFORE sending packet
+// FIXED VERSION
 // Steps: 0x5B (Handshake) → 0x5C (Key Exchange) → 0x5D (SN Confirm)
 // ============================================================
 
@@ -72,7 +72,6 @@ async function _step1_Handshake() {
         `Handshake – Versuch ${attempt + 1}/3…`
       );
 
-      // IMPORTANT: Register listener BEFORE sending
       const responsePromise = waitForResponse(CMD.HANDSHAKE);
 
       sendPacket(packet, false);
@@ -103,6 +102,8 @@ async function _step1_Handshake() {
 
   throw lastError || new Error('Handshake fehlgeschlagen');
 }
+
+// ── Parse Handshake Response ─────────────────────────────────
 
 function _parseHandshakeResponse(packet) {
   const payload = packet.slice(7, packet.length - 2);
@@ -142,12 +143,12 @@ async function _step2_KeyExchange() {
 
   const deadline = Date.now() + TIMING.PAIRING_TIMEOUT_MS;
 
-  // Register listener BEFORE sending first packet
   const responsePromise = waitForResponse(CMD.SEND_KEY);
 
   let retryInterval = null;
 
   const pairingPromise = new Promise((resolve, reject) => {
+
     responsePromise
       .then((response) => {
         if (retryInterval !== null) {
@@ -179,10 +180,10 @@ async function _step2_KeyExchange() {
         reject(error);
       });
 
-    // Send first packet immediately
     sendPacket(packet, false);
 
     retryInterval = setInterval(() => {
+
       if (Date.now() >= deadline) {
         clearInterval(retryInterval);
 
@@ -198,6 +199,7 @@ async function _step2_KeyExchange() {
       sendPacket(packet, false);
 
     }, TIMING.PAIRING_RETRY_MS);
+
   });
 
   try {
@@ -230,7 +232,6 @@ async function _step3_ConfirmSerialNumber() {
     Array.from(serialNumber)
   );
 
-  // IMPORTANT: Register listener BEFORE sending
   const responsePromise = waitForResponse(CMD.CONFIRM_SN);
 
   sendPacket(packet, false);
@@ -265,3 +266,7 @@ async function _step3_ConfirmSerialNumber() {
 }
 
 // ── Utility ──────────────────────────────────────────────────
+
+function _delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
