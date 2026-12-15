@@ -123,3 +123,66 @@ async function _step2_KeyExchange() {
         }
       })
       .catch((err) => {
+        // Fix: propagate errors from waitForResponse (e.g. timeout) to the outer Promise
+        clearInterval(retryInterval);
+        reject(err);
+      });
+
+    // Send key packet every second
+    const retryInterval = setInterval(() => {
+      if (Date.now() > deadline) {
+        clearInterval(retryInterval);
+        if (!responseReceived) {
+          reject(new Error('Pairing Timeout – Power-Button nicht gedrückt'));
+        }
+        return;
+      }
+      if (!responseReceived) {
+        sendPacket(packet, false);
+      }
+    }, TIMING.PAIRING_RETRY_MS);
+
+    // Send immediately on first call
+    sendPacket(packet, false);
+  });
+}
+
+// ── Step 3: Confirm Serial Number (0x5D) ─────────────────────
+
+async function _step3_ConfirmSerialNumber() {
+  reportProgress(3, 'Seriennummer wird bestätigt…');
+
+  if (!serialNumber) {
+    throw new Error('Keine Seriennummer aus Handshake erhalten');
+  }
+
+  const packet = buildPacket(
+    ADDR.APP,
+    ADDR.BLE,
+    CMD.CONFIRM_SN,
+    0x00,
+    Array.from(serialNumber)
+  );
+
+  sendPacket(packet, false);
+
+  const response = await withTimeout(
+    waitForResponse(CMD.CONFIRM_SN),
+    TIMING.RESPONSE_TIMEOUT_MS,
+    'Seriennummer-Bestätigung Timeout'
+  );
+
+  const ackByte = response[7];
+  if (ackByte !== 0x01) {
+    throw new Error(`SN-Bestätigung fehlgeschlagen – ACK: 0x${ackByte.toString(16)}`);
+  }
+
+  await _delay(200);
+  reportProgress(3, 'Pairing vollständig abgeschlossen!');
+}
+
+// ── Utility ───────────────────────────────────────────────────
+
+function _delay(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
