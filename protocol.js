@@ -1,171 +1,151 @@
 // ============================================================
-// pairing.js – BLE307 3-Step Pairing / Auth Flow
-// Diagnostic fixes: register response waiters BEFORE TX,
-// reject malformed handshake data instead of inventing an SN.
+// protocol.js – Ninebot BLE Protocol
+// Packet building, checksum, splitting, reassembly, parsing
 // ============================================================
 
-import { buildPacket, waitForResponse, withTimeout } from "./protocol.js";
-import { ADDR, CMD, TIMING } from "./registers.js";
-import { sendPacket, getCrypto } from "./ble.js";
-
-let serialNumber = null;
-let sessionKey = null;
-let progressCallback = null;
-
-export function onPairingProgress(cb) {
-  progressCallback = cb;
+export function calcChecksum(inner) {
+  let sum = 0;
+  for (const b of inner) sum += b;
+  const cs = 0xFFFF ^ (sum & 0xFFFF);
+  return [cs & 0xFF, (cs >> 8) & 0xFF];
 }
 
-function reportProgress(step, message) {
-  if (typeof progressCallback === "function") progressCallback(step, message);
+export function buildPacket(srcAddr, dstAddr, cmd, arg, payload = []) {
+  const inner = [srcAddr, dstAddr, cmd, arg, ...payload];
+  const [csLow, csHigh] = calcChecksum(inner);
+  return new Uint8Array([
+    0x5A, 0xA5, payload.length, ...inner, csLow, csHigh
+  ]);
 }
 
-export async function startPairing() {
-  serialNumber = null;
-  sessionKey = null;
+const BLE_MTU = 20;
 
-  await _step1_Handshake();
-  await _step2_KeyExchange();
-  await _step3_ConfirmSerialNumber();
-
-  const crypto = getCrypto();
-  if (crypto) crypto.setKey(sessionKey);
+export function splitPacket(packet) {
+  const chunks = [];
+  for (let i = 0; i < packet.length; i += BLE_MTU) {
+    chunks.push(packet.slice(i, i + BLE_MTU));
+  }
+  return chunks;
 }
 
-async function _step1_Handshake() {
-  reportProgress(1, "Wysyłanie handshake…");
-  const packet = buildPacket(ADDR.APP, ADDR.BLE, CMD.HANDSHAKE, 0x00);
+let receiveBuffer = new Uint8Array(0);
+const packetHandlers = new Map();
 
-  let lastError;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    // IMPORTANT: arm the waiter before sending; otherwise a fast reply can be missed.
-    const responsePromise = waitForResponse(CMD.HANDSHAKE);
-    try {
-      reportProgress(1, `Handshake: próba ${attempt}/3…`);
-      sendPacket(packet, false);
-      const response = await withTimeout(
-        responsePromise,
-        TIMING.RESPONSE_TIMEOUT_MS,
-        "Handshake timeout – brak poprawnej odpowiedzi protokołu"
-      );
-      _parseHandshakeResponse(response);
-      reportProgress(1, "Handshake odpowiedział; odebrano numer seryjny");
-      await _delay(200);
-      return;
-    } catch (error) {
-      lastError = error;
-      if (attempt === 3) break;
-      await _delay(500);
+export function processIncomingChunk(chunk, onPacket) {
+  const merged = new Uint8Array(
+    receiveBuffer.length + chunk.length
+  );
+
+  merged.set(receiveBuffer);
+  merged.set(chunk, receiveBuffer.length);
+  receiveBuffer = merged;
+
+  while (receiveBuffer.length >= 4) {
+    if (
+      receiveBuffer[0] !== 0x5A ||
+      receiveBuffer[1] !== 0xA5
+    ) {
+      receiveBuffer = receiveBuffer.slice(1);
+      continue;
+    }
+
+    const payloadLen = receiveBuffer[2];
+    const totalLen = 2 + 1 + 4 + payloadLen + 2;
+
+    if (receiveBuffer.length < totalLen) break;
+
+    const fullPacket = receiveBuffer.slice(0, totalLen);
+    receiveBuffer = receiveBuffer.slice(totalLen);
+
+    if (isValidPacket(fullPacket)) {
+      onPacket(fullPacket);
+      dispatchPacket(fullPacket);
     }
   }
-  throw lastError ?? new Error("Handshake nie powiódł się");
 }
 
-function _parseHandshakeResponse(packet) {
-  const payload = packet.slice(7, packet.length - 2);
-
-  // The original code silently substituted fourteen zero bytes when the
-  // response was short. That could make the next authentication step invalid.
-  if (payload.length < 27) {
-    throw new Error(
-      `Odpowiedź handshake jest za krótka (${payload.length} B danych); ` +
-        "nie można wiarygodnie odczytać numeru seryjnego"
-    );
-  }
-
-  serialNumber = payload.slice(13, 27);
-  if (serialNumber.every((byte) => byte === 0x00)) {
-    throw new Error(
-      "Handshake zwrócił pusty numer seryjny – przerwano dalszą komunikację"
-    );
-  }
+export function resetReceiveBuffer() {
+  receiveBuffer = new Uint8Array(0);
 }
 
-async function _step2_KeyExchange() {
-  reportProgress(2, "Handshake OK. Oczekiwanie na potwierdzenie hulajnogi…");
-  sessionKey = globalThis.crypto.getRandomValues(new Uint8Array(16));
-  const packet = buildPacket(
-    ADDR.APP,
-    ADDR.BLE,
-    CMD.SEND_KEY,
-    0x00,
-    Array.from(sessionKey)
+export function isValidPacket(packet) {
+  if (packet.length < 7) return false;
+
+  if (
+    packet[0] !== 0x5A ||
+    packet[1] !== 0xA5
+  ) return false;
+
+  const payloadLen = packet[2];
+  const expectedLen = 2 + 1 + 4 + payloadLen + 2;
+
+  if (packet.length < expectedLen) return false;
+
+  const innerEnd = 3 + 4 + payloadLen;
+  const inner = packet.slice(3, innerEnd);
+  const [csLow, csHigh] = calcChecksum(Array.from(inner));
+
+  return (
+    packet[innerEnd] === csLow &&
+    packet[innerEnd + 1] === csHigh
   );
-  const deadline = Date.now() + TIMING.PAIRING_TIMEOUT_MS;
+}
 
-  return new Promise((resolve, reject) => {
-    let responseReceived = false;
-    let retryInterval = null;
-
-    const responsePromise = waitForResponse(CMD.SEND_KEY);
-    responsePromise
-      .then((response) => {
-        responseReceived = true;
-        if (retryInterval) clearInterval(retryInterval);
-        const ackByte = response[7];
-        if (ackByte === 0x01) {
-          reportProgress(2, "Potwierdzenie odebrane");
-          resolve();
-        } else {
-          reject(
-            new Error(
-              `Wymiana klucza: nieoczekiwany ACK 0x${Number(ackByte).toString( 16 )}`
-            )
-          );
-        }
-      })
-      .catch((error) => {
-        if (retryInterval) clearInterval(retryInterval);
-        reject(error);
-      });
-
-    retryInterval = setInterval(() => {
-      if (Date.now() > deadline) {
-        clearInterval(retryInterval);
-        if (!responseReceived)
-          reject(new Error("Timeout oczekiwania na potwierdzenie hulajnogi"));
-        return;
-      }
-      if (!responseReceived) sendPacket(packet, false);
-    }, TIMING.PAIRING_RETRY_MS);
-
-    sendPacket(packet, false);
+export function waitForResponse(expectedCmd) {
+  return new Promise((resolve) => {
+    packetHandlers.set(expectedCmd, resolve);
   });
 }
 
-async function _step3_ConfirmSerialNumber() {
-  reportProgress(3, "Potwierdzanie numeru seryjnego…");
-  if (!serialNumber) throw new Error("Brak numeru seryjnego z handshake");
+function dispatchPacket(packet) {
+  const cmd = packet[5];
 
-  const packet = buildPacket(
-    ADDR.APP,
-    ADDR.BLE,
-    CMD.CONFIRM_SN,
-    0x00,
-    Array.from(serialNumber)
-  );
-
-  // Register before TX to avoid missing a quick response.
-  const responsePromise = waitForResponse(CMD.CONFIRM_SN);
-  sendPacket(packet, false);
-
-  const response = await withTimeout(
-    responsePromise,
-    TIMING.RESPONSE_TIMEOUT_MS,
-    "Timeout potwierdzenia numeru seryjnego"
-  );
-
-  const ackByte = response[7];
-  if (ackByte !== 0x01) {
-    throw new Error(
-      `Potwierdzenie SN nie powiodło się – ACK: 0x${Number(ackByte).toString( 16 )}`
-    );
+  if (packetHandlers.has(cmd)) {
+    const resolve = packetHandlers.get(cmd);
+    packetHandlers.delete(cmd);
+    resolve(packet);
   }
-
-  await _delay(200);
-  reportProgress(3, "Etap potwierdzenia zakończony");
 }
 
-function _delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export function clearResponseWaiters() {
+  packetHandlers.clear();
+}
+
+export function withTimeout(promise, ms, errorMsg) {
+  const timeout = new Promise((_, reject) =>
+    setTimeout(
+      () => reject(new Error(errorMsg)),
+      ms
+    )
+  );
+
+  return Promise.race([promise, timeout]);
+}
+
+export function parsePacket(packet) {
+  const payloadLen = packet[2];
+
+  return {
+    srcAddr: packet[3],
+    dstAddr: packet[4],
+    cmd: packet[5],
+    arg: packet[6],
+    payload: packet.slice(7, 7 + payloadLen),
+  };
+}
+
+export function readUint16LE(payload, offset = 0) {
+  return (
+    payload[offset] |
+    (payload[offset + 1] << 8)
+  );
+}
+
+export function readUint32LE(payload, offset = 0) {
+  return (
+    payload[offset] |
+    (payload[offset + 1] << 8) |
+    (payload[offset + 2] << 16) |
+    (payload[offset + 3] << 24)
+  ) >>> 0;
 }
