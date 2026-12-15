@@ -3,34 +3,23 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ninebot F2 Pro D – BLE Diagnostics</title>
+<title>Ninebot F2 Pro D – Diagnostics</title>
 <style>
 *{box-sizing:border-box}
-body{
-  margin:0;padding:20px;background:#10151d;color:#edf2f7;
-  font-family:Arial,sans-serif
-}
-main{max-width:750px;margin:auto}
+body{margin:0;padding:18px;background:#10151d;color:#edf2f7;font-family:Arial,sans-serif}
+main{max-width:760px;margin:auto}
 h1{color:#55d6a5}
-button{
-  width:100%;padding:16px;margin:8px 0;border:0;
-  border-radius:9px;background:#20b889;color:#07130f;
-  font-size:16px;font-weight:bold
-}
-button.secondary{background:#394657;color:white}
-#log{
-  background:#080c12;border:1px solid #354052;
-  border-radius:9px;padding:12px;min-height:300px;
-  white-space:pre-wrap;overflow-wrap:anywhere;
-  font:12px monospace;color:#a8f0d1
-}
-.status{padding:12px;background:#202b39;border-radius:8px}
+button{width:100%;padding:15px;margin:7px 0;border:0;border-radius:9px;background:#20b889;color:#07130f;font-size:16px;font-weight:bold}
+.secondary{background:#394657;color:white}
+.status{padding:13px;background:#202b39;border-radius:8px;margin:12px 0}
+#log{background:#080c12;border:1px solid #354052;border-radius:9px;padding:12px;min-height:280px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px monospace;color:#a8f0d1}
+.small{color:#aab6c5;font-size:13px;line-height:1.5}
 </style>
 </head>
 <body>
 <main>
 <h1>Ninebot F2 Pro D</h1>
-<p>Diagnostyka połączenia Bluetooth</p>
+<p>Nowa diagnostyka Bluetooth</p>
 
 <div class="status" id="status">Status: rozłączono</div>
 
@@ -38,141 +27,15 @@ button.secondary{background:#394657;color:white}
 <button id="disconnect" class="secondary">ROZŁĄCZ</button>
 <button id="clear" class="secondary">WYCZYŚĆ LOG</button>
 
-<h3>Log komunikacji</h3>
+<h3>Wykryte usługi i charakterystyki</h3>
 <div id="log"></div>
+
+<p class="small">
+Aplikacja wykonuje wyłącznie diagnostykę połączenia.
+Nie wysyła komend zmieniających ustawienia hulajnogi.
+</p>
 </main>
 
-<script type="module">
-const logBox=document.getElementById("log");
-const statusBox=document.getElementById("status");
-
-let device=null;
-let server=null;
-
-function log(message,data){
-  const time=new Date().toLocaleTimeString();
-  let line=`[${time}] ${message}`;
-  if(data!==undefined) line+="\n"+JSON.stringify(data,null,2);
-  logBox.textContent+=line+"\n\n";
-  logBox.scrollTop=logBox.scrollHeight;
-}
-
-function setStatus(value){
-  statusBox.textContent="Status: "+value;
-}
-
-function hex(value){
-  return Array.from(
-    new Uint8Array(value.buffer,value.byteOffset,value.byteLength),
-    b=>b.toString(16).padStart(2,"0")
-  ).join(" ").toUpperCase();
-}
-
-async function connect(){
-  try{
-    if(!navigator.bluetooth){
-      throw new Error("Ta przeglądarka nie obsługuje Web Bluetooth.");
-    }
-
-    log("Otwieram systemowy wybór urządzenia...");
-
-    device=await navigator.bluetooth.requestDevice({
-      acceptAllDevices:true,
-      optionalServices:[
-        "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
-        "6e400001-0000-0000-006e-696e65626f74"
-      ]
-    });
-
-    log("Wybrane urządzenie",{
-      name:device.name,
-      id:device.id
-    });
-
-    device.addEventListener(
-      "gattserverdisconnected",
-      ()=>{
-        setStatus("rozłączono");
-        log("Utracono połączenie GATT");
-      }
-    );
-
-    log("Łączę GATT...");
-    server=await device.gatt.connect();
-
-    setStatus("połączono z "+(device.name||"hulajnogą"));
-    log("Połączono GATT.");
-
-    const services=await server.getPrimaryServices();
-
-    log("Liczba usług: "+services.length);
-
-    for(const service of services){
-      log("USŁUGA "+service.uuid);
-
-      const chars=await service.getCharacteristics();
-
-      for(const characteristic of chars){
-        const props=characteristic.properties;
-        const flags=[];
-
-        if(props.read)flags.push("read");
-        if(props.write)flags.push("write");
-        if(props.writeWithoutResponse)flags.push("writeWithoutResponse");
-        if(props.notify)flags.push("notify");
-        if(props.indicate)flags.push("indicate");
-
-        log("CHAR "+characteristic.uuid+" ["+flags.join(", ")+"]");
-
-        if(props.notify||props.indicate){
-          try{
-            await characteristic.startNotifications();
-
-            characteristic.addEventListener(
-              "characteristicvaluechanged",
-              event=>{
-                const value=event.target.value;
-                log("BLE RX",{
-                  uuid:characteristic.uuid,
-                  length:value.byteLength,
-                  hex:hex(value)
-                });
-              }
-            );
-
-            log("Nasłuch aktywny: "+characteristic.uuid);
-          }catch(error){
-            log("Nie udało się uruchomić nasłuchu",error.message);
-          }
-        }
-      }
-    }
-
-    log("Diagnostyka zakończona. Program nie wysyła komend do hulajnogi.");
-
-  }catch(error){
-    log("BŁĄD",{
-      name:error.name,
-      message:error.message
-    });
-    setStatus("błąd połączenia");
-  }
-}
-
-function disconnect(){
-  if(device?.gatt?.connected){
-    device.gatt.disconnect();
-  }
-  server=null;
-  setStatus("rozłączono");
-  log("Rozłączono urządzenie.");
-}
-
-document.getElementById("connect").addEventListener("click",connect);
-document.getElementById("disconnect").addEventListener("click",disconnect);
-document.getElementById("clear").addEventListener("click",()=>{
-  logBox.textContent="";
-});
-</script>
+<script type="module" src="./app.js"></script>
 </body>
 </html>
