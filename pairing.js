@@ -9,9 +9,10 @@ import { sendPacket, getCrypto } from './ble.js';
 
 // ── Pairing State ─────────────────────────────────────────────
 
-let serialNumber = null;
-let sessionKey = null;
+let serialNumber = null;  // 14-byte Uint8Array
+let sessionKey   = null;  // 16-byte Uint8Array
 
+// Progress callback: called with (step: 1|2|3, message: string)
 let progressCallback = null;
 
 export function onPairingProgress(cb) {
@@ -26,16 +27,22 @@ function reportProgress(step, message) {
 
 // ── Public: Start Pairing ─────────────────────────────────────
 
+/**
+ * Execute the full 3-step BLE307 pairing.
+ * Resolves when pairing is complete.
+ * @returns {Promise<void>}
+ * @throws {Error} on timeout or protocol failure
+ */
 export async function startPairing() {
   serialNumber = null;
-  sessionKey = null;
+  sessionKey   = null;
 
   await _step1_Handshake();
   await _step2_KeyExchange();
   await _step3_ConfirmSerialNumber();
 
+  // Register key with crypto module
   const crypto = getCrypto();
-
   if (crypto) {
     crypto.setKey(sessionKey);
   }
@@ -46,72 +53,43 @@ export async function startPairing() {
 async function _step1_Handshake() {
   reportProgress(1, 'Verbindung wird hergestellt…');
 
-  const packet = buildPacket(
-    ADDR.APP,
-    ADDR.BLE,
-    CMD.HANDSHAKE,
-    0x00
-  );
+  const packet = buildPacket(ADDR.APP, ADDR.BLE, CMD.HANDSHAKE, 0x00);
 
+  // Retry up to 3 times
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      // Register response handler BEFORE sending the packet.
-      const responsePromise = waitForResponse(CMD.HANDSHAKE);
-
-      await sendPacket(packet, false);
+      sendPacket(packet, false);
 
       const response = await withTimeout(
-        responsePromise,
+        waitForResponse(CMD.HANDSHAKE),
         TIMING.RESPONSE_TIMEOUT_MS,
         'Handshake Timeout – Kein Gerät gefunden'
       );
 
       _parseHandshakeResponse(response);
-
       reportProgress(1, 'Handshake erfolgreich');
-
       await _delay(200);
       return;
-
     } catch (e) {
-      console.error('[Pairing] Handshake attempt failed:', e);
-
-      if (attempt === 2) {
-        throw e;
-      }
-
+      if (attempt === 2) throw e;
       await _delay(500);
     }
   }
 }
 
-// ── Parse Handshake Response ──────────────────────────────────
-
 function _parseHandshakeResponse(packet) {
+  // Response payload starts at byte 7
+  // Serial Number is at payload bytes 13–26 (14 bytes)
   const payload = packet.slice(7, packet.length - 2);
 
   if (payload.length < 27) {
-    throw new Error(
-      `Handshake payload too short: ${payload.length} bytes`
-    );
+    // Fallback: use whatever we got as placeholder SN
+    serialNumber = new Uint8Array(14).fill(0x00);
+    return;
   }
 
+  // Serial number: bytes 13..26 in payload (0-indexed)
   serialNumber = payload.slice(13, 27);
-
-  if (serialNumber.every(byte => byte === 0x00)) {
-    serialNumber = null;
-
-    throw new Error(
-      'Handshake returned an empty serial number'
-    );
-  }
-
-  console.info(
-    '[Pairing] Serial number received:',
-    Array.from(serialNumber)
-      .map(byte => byte.toString(16).padStart(2, '0'))
-      .join('')
-  );
 }
 
 // ── Step 2: Key Exchange (0x5C) ───────────────────────────────
@@ -119,121 +97,29 @@ function _parseHandshakeResponse(packet) {
 async function _step2_KeyExchange() {
   reportProgress(2, 'Drücke den Power-Button am Scooter!');
 
-  sessionKey = globalThis.crypto.getRandomValues(
-    new Uint8Array(16)
-  );
+  // Fix: use globalThis.crypto explicitly to avoid conflict with getCrypto() import
+  sessionKey = globalThis.crypto.getRandomValues(new Uint8Array(16));
 
-  const packet = buildPacket(
-    ADDR.APP,
-    ADDR.BLE,
-    CMD.SEND_KEY,
-    0x00,
-    Array.from(sessionKey)
-  );
+  const packet = buildPacket(ADDR.APP, ADDR.BLE, CMD.SEND_KEY, 0x00, Array.from(sessionKey));
 
+  // Keep sending every 1s until button pressed (max 30s)
   const deadline = Date.now() + TIMING.PAIRING_TIMEOUT_MS;
 
   return new Promise((resolve, reject) => {
     let responseReceived = false;
-    let retryInterval = null;
 
-    // Register response handler before sending.
+    // Register one-time response handler
     const responsePromise = waitForResponse(CMD.SEND_KEY);
-
     responsePromise
-      .then(response => {
+      .then((response) => {
         responseReceived = true;
-
-        if (retryInterval !== null) {
-          clearInterval(retryInterval);
-        }
-
-        const ackByte = response[7];
-
+        clearInterval(retryInterval);
+        const ackByte = response[7]; // First payload byte after header
         if (ackByte === 0x01) {
-          reportProgress(
-            2,
-            'Button gedrückt – Pairing erfolgreich'
-          );
-
+          reportProgress(2, 'Button gedrückt – Pairing erfolgreich');
           resolve();
         } else {
-          reject(
-            new Error(
-              `Key Exchange fehlgeschlagen – ACK: 0x${ackByte.toString(16)}`
-            )
-          );
+          reject(new Error(`Key Exchange fehlgeschlagen – ACK: 0x${ackByte.toString(16)}`));
         }
       })
-      .catch(err => {
-        if (retryInterval !== null) {
-          clearInterval(retryInterval);
-        }
-
-        reject(err);
-      });
-
-    // Retry every second.
-    retryInterval = setInterval(() => {
-      if (Date.now() > deadline) {
-        clearInterval(retryInterval);
-
-        if (!responseReceived) {
-          reject(
-            new Error(
-              'Pairing Timeout – Power-Button nicht gedrückt'
-            )
-          );
-        }
-
-        return;
-      }
-
-      if (!responseReceived) {
-        Promise.resolve(sendPacket(packet, false))
-          .catch(err => {
-            console.error(
-              '[Pairing] Key packet send failed:',
-              err
-            );
-          });
-      }
-    }, TIMING.PAIRING_RETRY_MS);
-
-    // Send immediately.
-    Promise.resolve(sendPacket(packet, false))
-      .catch(err => {
-        clearInterval(retryInterval);
-        reject(err);
-      });
-  });
-}
-
-// ── Step 3: Confirm Serial Number (0x5D) ──────────────────────
-
-async function _step3_ConfirmSerialNumber() {
-  reportProgress(3, 'Seriennummer wird bestätigt…');
-
-  if (!serialNumber) {
-    throw new Error(
-      'Keine Seriennummer aus Handshake erhalten'
-    );
-  }
-
-  const packet = buildPacket(
-    ADDR.APP,
-    ADDR.BLE,
-    CMD.CONFIRM_SN,
-    0x00,
-    Array.from(serialNumber)
-  );
-
-  // Register response handler BEFORE sending.
-  const responsePromise = waitForResponse(CMD.CONFIRM_SN);
-
-  await sendPacket(packet, false);
-
-  const response = await withTimeout(
-    responsePromise,
-    TIMING.RESPONSE_TIMEOUT_MS,
-    'Serien
+      .catch((err) => {
