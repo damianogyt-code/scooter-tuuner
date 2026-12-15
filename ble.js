@@ -3,87 +3,69 @@
 // Connect, Disconnect, Send Queue, Receive Buffer
 // ============================================================
 
-import { BLE_UUID, TIMING } from './registers.js';
-import { processIncomingChunk, resetReceiveBuffer, clearResponseWaiters, splitPacket } from './protocol.js';
-import { NinebotCrypto } from './crypto.js';
+import { BLE_UUID, TIMING } from "./registers.js";
+import {
+  processIncomingChunk,
+  resetReceiveBuffer,
+  clearResponseWaiters,
+  splitPacket,
+} from "./protocol.js";
+import { NinebotCrypto } from "./crypto.js";
 
-// ── State ────────────────────────────────────────────────────
-
-let bleDevice   = null;
-let gattServer  = null;
-let txChar      = null;
-let rxChar      = null;
+let bleDevice = null;
+let gattServer = null;
+let txChar = null;
+let rxChar = null;
 
 export let ninebotCrypto = null;
-export let isConnected   = false;
+export let isConnected = false;
 
-// Send queue state
-const sendQueue  = [];
-let   isSending  = false;
-
-// Disconnect callback (set by app.js)
+const sendQueue = [];
+let isSending = false;
 let onDisconnectCallback = null;
 
-// ── Public API ────────────────────────────────────────────────
-
-/**
- * Register a function to call when BLE disconnects.
- * @param {Function} cb
- */
 export function onDisconnect(cb) {
   onDisconnectCallback = cb;
 }
 
-/**
- * Connect to the Ninebot scooter via Web Bluetooth.
- * Starts BLE notifications on RX characteristic.
- * @returns {Promise<string>} Device name
- */
 export async function bleConnect() {
   if (!navigator.bluetooth) {
-    throw new Error('Web Bluetooth nicht unterstützt. Bitte Chrome auf Android oder Desktop nutzen.');
+    throw new Error(
+      "Web Bluetooth nicht unterstützt. Bitte Chrome auf Android oder Desktop nutzen."
+    );
   }
 
-  // Zum Debuggen: Alle Geräte anzeigen, um den echten Namen zu sehen
   bleDevice = await navigator.bluetooth.requestDevice({
     acceptAllDevices: true,
     optionalServices: [BLE_UUID.UART_SERVICE],
   });
-  // Produktiv: Nur passende Geräte anzeigen
-  // bleDevice = await navigator.bluetooth.requestDevice({
-    // filters: [
-      // { namePrefix: 'YG' },
-      // { namePrefix: 'Ninebot' },
-      // { namePrefix: 'MIScooter' },
-      // { namePrefix: 'NB' },
-    // ],
-    // optionalServices: [BLE_UUID.UART_SERVICE],
-  // });
 
-
-  bleDevice.addEventListener('gattserverdisconnected', _handleDisconnect);
+  bleDevice.addEventListener("gattserverdisconnected", _handleDisconnect);
 
   gattServer = await bleDevice.gatt.connect();
   const service = await gattServer.getPrimaryService(BLE_UUID.UART_SERVICE);
-
   txChar = await service.getCharacteristic(BLE_UUID.TX_CHAR);
   rxChar = await service.getCharacteristic(BLE_UUID.RX_CHAR);
 
+  rxChar.addEventListener("characteristicvaluechanged", _onDataReceived);
   await rxChar.startNotifications();
-  rxChar.addEventListener('characteristicvaluechanged', _onDataReceived);
 
   ninebotCrypto = new NinebotCrypto();
-  isConnected   = true;
-
+  isConnected = true;
   resetReceiveBuffer();
   clearResponseWaiters();
 
-  return bleDevice.name ?? 'Unbekanntes Gerät';
+  _diagnostic("BLE connected", {
+    name: bleDevice.name ?? "Unbekanntes Gerät",
+    gattConnected: Boolean(gattServer?.connected),
+    service: BLE_UUID.UART_SERVICE,
+    tx: BLE_UUID.TX_CHAR,
+    rx: BLE_UUID.RX_CHAR,
+  });
+
+  return bleDevice.name ?? "Unbekanntes Gerät";
 }
 
-/**
- * Disconnect from the scooter cleanly.
- */
 export function bleDisconnect() {
   if (bleDevice && bleDevice.gatt.connected) {
     bleDevice.gatt.disconnect();
@@ -91,25 +73,16 @@ export function bleDisconnect() {
   _cleanupState();
 }
 
-/**
- * Queue a packet for sending. Applies MTU splitting.
- * @param {Uint8Array} packet - Raw (unencrypted) packet
- * @param {boolean} encrypt   - Whether to encrypt via NinebotCrypto
- */
 export function sendPacket(packet, encrypt = false) {
   let data = packet;
   if (encrypt && ninebotCrypto && ninebotCrypto._key) {
     data = ninebotCrypto.encrypt(packet);
   }
+  _diagnostic("BLE TX", { encrypted: Boolean(encrypt), hex: _hex(data) });
   sendQueue.push(data);
   if (!isSending) _processQueue();
 }
 
-/**
- * Send raw bytes directly (for Methode A hex direct).
- * @param {Uint8Array} bytes
- * @param {number} times - Repeat count
- */
 export async function sendRaw(bytes, times = 3) {
   for (let i = 0; i < times; i++) {
     await txChar.writeValue(bytes);
@@ -117,14 +90,9 @@ export async function sendRaw(bytes, times = 3) {
   }
 }
 
-/**
- * Returns the NinebotCrypto instance.
- */
 export function getCrypto() {
   return ninebotCrypto;
 }
-
-// ── Internal Queue Processing ─────────────────────────────────
 
 async function _processQueue() {
   if (!txChar || !isConnected) {
@@ -140,7 +108,8 @@ async function _processQueue() {
       try {
         await txChar.writeValue(chunk);
       } catch (e) {
-        console.error('BLE write error:', e);
+        _diagnostic("BLE write error", { message: e?.message ?? String(e) });
+        console.error("BLE write error:", e);
       }
       await _delay(TIMING.CHUNK_DELAY_MS);
     }
@@ -149,13 +118,18 @@ async function _processQueue() {
   isSending = false;
 }
 
-// ── Data Reception ────────────────────────────────────────────
-
 function _onDataReceived(event) {
-  const raw  = new Uint8Array(event.target.value.buffer);
-  let chunk  = raw;
+  const value = event?.target?.value;
+  if (!value) {
+    _diagnostic("BLE RX empty event");
+    return;
+  }
 
-  // Decrypt if crypto is active
+  // DataView can be a slice of a larger ArrayBuffer. Respect its offset/length.
+  const raw = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  _diagnostic("BLE RX", { hex: _hex(raw), length: raw.length });
+
+  let chunk = raw;
   if (ninebotCrypto && ninebotCrypto._key) {
     chunk = ninebotCrypto.decrypt(raw);
   }
@@ -164,38 +138,57 @@ function _onDataReceived(event) {
 }
 
 function _handleCompletePacket(packet) {
-  // Dispatched internally by processIncomingChunk via dispatchPacket
-  // Additional global handler hook for app-level status updates
-  if (typeof window._ninebotPacketHook === 'function') {
+  _diagnostic("Valid protocol packet", {
+    src: packet[3],
+    dst: packet[4],
+    cmd: `0x${packet[5].toString(16).padStart(2, "0")}`,
+    arg: `0x${packet[6].toString(16).padStart(2, "0")}`,
+    length: packet.length,
+    hex: _hex(packet),
+  });
+
+  if (typeof window._ninebotPacketHook === "function") {
     window._ninebotPacketHook(packet);
   }
 }
 
-// ── Disconnect Handling ───────────────────────────────────────
+function _diagnostic(message, details = {}) {
+  const entry = { time: new Date().toISOString(), message, ...details };
+  console.info("[Ninebot diagnostic]", entry);
+  if (
+    typeof window !== "undefined" &&
+    typeof window._ninebotDiagnosticHook === "function"
+  ) {
+    window._ninebotDiagnosticHook(entry);
+  }
+}
+
+function _hex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0"))
+    .join(" ")
+    .toUpperCase();
+}
 
 function _handleDisconnect() {
+  _diagnostic("BLE disconnected");
   _cleanupState();
-  if (typeof onDisconnectCallback === 'function') {
+  if (typeof onDisconnectCallback === "function") {
     onDisconnectCallback();
   }
 }
 
 function _cleanupState() {
-  isConnected  = false;
-  gattServer   = null;
-  txChar       = null;
-  rxChar       = null;
-  isSending    = false;
+  isConnected = false;
+  gattServer = null;
+  txChar = null;
+  rxChar = null;
+  isSending = false;
   sendQueue.length = 0;
   resetReceiveBuffer();
   clearResponseWaiters();
-  if (ninebotCrypto) {
-    ninebotCrypto.reset();
-  }
+  if (ninebotCrypto) ninebotCrypto.reset();
 }
 
-// ── Utilities ─────────────────────────────────────────────────
-
 function _delay(ms) {
-  return new Promise(r => setTimeout(r, ms));
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
